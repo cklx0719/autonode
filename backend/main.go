@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,10 +36,13 @@ type response struct {
 type node struct {
 	ID              int64  `json:"id"`
 	Name            string `json:"name"`
+	Region          string `json:"region"`
+	Tags            string `json:"tags"`
 	Mode            string `json:"mode"`
 	Token           string `json:"token"`
 	Status          string `json:"status"`
 	IP              string `json:"ip"`
+	LatencyMS       int    `json:"latency_ms"`
 	LastHeartbeatAt string `json:"last_heartbeat_at"`
 	CreatedAt       string `json:"created_at"`
 }
@@ -84,6 +89,25 @@ type integrationJob struct {
 	CreatedAt string `json:"created_at"`
 }
 
+type auditLog struct {
+	ID          int64  `json:"id"`
+	OperationID string `json:"operation_id"`
+	Action      string `json:"action"`
+	TargetType  string `json:"target_type"`
+	TargetID    int64  `json:"target_id"`
+	NodeID      int64  `json:"node_id"`
+	Status      string `json:"status"`
+	Message     string `json:"message"`
+	CreatedAt   string `json:"created_at"`
+}
+
+type metricsSummary struct {
+	NodesStatus      map[string]int `json:"nodes_status"`
+	TasksStatus      map[string]int `json:"tasks_status"`
+	IntegrationJobs  map[string]int `json:"integration_jobs"`
+	AuditCount24h    int            `json:"audit_count_24h"`
+}
+
 func main() {
 	db, err := initDB()
 	if err != nil {
@@ -104,6 +128,9 @@ func main() {
 	mux.HandleFunc("/api/v1/tasks/", s.handleTaskSubroutes)
 	mux.HandleFunc("/api/v1/domains", s.handleDomains)
 	mux.HandleFunc("/api/v1/domains/bind", s.handleBindDomain)
+	mux.HandleFunc("/api/v1/audit-logs", s.handleAuditLogs)
+	mux.HandleFunc("/api/v1/metrics/summary", s.handleMetricsSummary)
+	mux.HandleFunc("/api/v1/ops/bootstrap-check", s.handleBootstrapCheck)
 	mux.HandleFunc("/api/v1/integrations/cloudflare/config", s.handleCloudflareConfig)
 	mux.HandleFunc("/api/v1/integrations/cloudflare/dns/sync", s.handleCloudflareDNSSync)
 	mux.HandleFunc("/api/v1/integrations/bt/config", s.handleBTConfig)
@@ -120,6 +147,15 @@ func main() {
 	go s.startTaskScheduler()
 
 	addr := ":8080"
+	certFile := strings.TrimSpace(os.Getenv("SERVER_TLS_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("SERVER_TLS_KEY_FILE"))
+	if certFile != "" && keyFile != "" {
+		log.Printf("backend listening on %s with tls", addr)
+		if err := http.ListenAndServeTLS(addr, certFile, keyFile, corsMiddleware(mux)); err != nil {
+			log.Fatalf("server exit: %v", err)
+		}
+		return
+	}
 	log.Printf("backend listening on %s", addr)
 	if err := http.ListenAndServe(addr, corsMiddleware(mux)); err != nil {
 		log.Fatalf("server exit: %v", err)
@@ -141,10 +177,13 @@ func initDB() (*sql.DB, error) {
 CREATE TABLE IF NOT EXISTS nodes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
+  region TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '',
   mode TEXT NOT NULL,
   token TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'online',
   ip TEXT NOT NULL DEFAULT '',
+  latency_ms INTEGER NOT NULL DEFAULT 0,
   last_heartbeat_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
@@ -221,6 +260,15 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	if err = ensureColumn(db, "dispatch_tasks", "updated_at", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return nil, err
 	}
+	if err = ensureColumn(db, "nodes", "latency_ms", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return nil, err
+	}
+	if err = ensureColumn(db, "nodes", "region", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return nil, err
+	}
+	if err = ensureColumn(db, "nodes", "tags", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return nil, err
+	}
 	if _, err = db.Exec(`UPDATE dispatch_tasks SET updated_at = created_at WHERE updated_at = ''`); err != nil {
 		return nil, err
 	}
@@ -282,6 +330,14 @@ func (s *server) handleNodeSubroutes(w http.ResponseWriter, r *http.Request) {
 		s.handleNodeDetail(w, nodeID)
 		return
 	}
+	if len(parts) == 5 && parts[4] == "install-command" {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, response{Code: 1002, Message: "method not allowed", Data: nil})
+			return
+		}
+		s.handleNodeInstallCommand(w, r, nodeID)
+		return
+	}
 	if len(parts) == 6 && parts[4] == "configs" && parts[5] == "publish" {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, response{Code: 1002, Message: "method not allowed", Data: nil})
@@ -291,6 +347,199 @@ func (s *server) handleNodeSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusNotFound, response{Code: 1002, Message: "not found", Data: nil})
+}
+
+func (s *server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, response{Code: 1002, Message: "method not allowed", Data: nil})
+		return
+	}
+	actionFilter := strings.TrimSpace(r.URL.Query().Get("action"))
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	targetTypeFilter := strings.TrimSpace(r.URL.Query().Get("target_type"))
+	nodeIDFilter := int64(0)
+	if nodeRaw := strings.TrimSpace(r.URL.Query().Get("node_id")); nodeRaw != "" {
+		parsed, err := strconv.ParseInt(nodeRaw, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSON(w, http.StatusBadRequest, response{Code: 1002, Message: "invalid node_id", Data: nil})
+			return
+		}
+		nodeIDFilter = parsed
+	}
+	rows, err := s.db.Query(`
+SELECT id, operation_id, action, target_type, target_id, node_id, status, message, created_at
+FROM audit_logs
+WHERE (? = '' OR action = ?)
+  AND (? = '' OR status = ?)
+  AND (? = '' OR target_type = ?)
+  AND (? = 0 OR node_id = ?)
+ORDER BY id DESC
+LIMIT 200
+`, actionFilter, actionFilter, statusFilter, statusFilter, targetTypeFilter, targetTypeFilter, nodeIDFilter, nodeIDFilter)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	defer rows.Close()
+	items := make([]auditLog, 0)
+	for rows.Next() {
+		var it auditLog
+		if err := rows.Scan(&it.ID, &it.OperationID, &it.Action, &it.TargetType, &it.TargetID, &it.NodeID, &it.Status, &it.Message, &it.CreatedAt); err != nil {
+			writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+			return
+		}
+		items = append(items, it)
+	}
+	writeJSON(w, http.StatusOK, response{Code: 0, Message: "ok", Data: items})
+}
+
+func (s *server) handleMetricsSummary(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, response{Code: 1002, Message: "method not allowed", Data: nil})
+		return
+	}
+	buildCountMap := func(query string) (map[string]int, error) {
+		rows, err := s.db.Query(query)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		m := map[string]int{}
+		for rows.Next() {
+			var k string
+			var c int
+			if err := rows.Scan(&k, &c); err != nil {
+				return nil, err
+			}
+			m[k] = c
+		}
+		return m, nil
+	}
+	nodesStatus, err := buildCountMap(`SELECT status, COUNT(1) FROM nodes GROUP BY status`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	tasksStatus, err := buildCountMap(`SELECT status, COUNT(1) FROM dispatch_tasks GROUP BY status`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	integrationJobs, err := buildCountMap(`SELECT status, COUNT(1) FROM integration_jobs GROUP BY status`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	cutoff := time.Now().Add(-24 * time.Hour).Format(time.RFC3339)
+	var auditCount24h int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM audit_logs WHERE created_at >= ?`, cutoff).Scan(&auditCount24h); err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, response{
+		Code:    0,
+		Message: "ok",
+		Data: metricsSummary{
+			NodesStatus:     nodesStatus,
+			TasksStatus:     tasksStatus,
+			IntegrationJobs: integrationJobs,
+			AuditCount24h:   auditCount24h,
+		},
+	})
+}
+
+func (s *server) handleBootstrapCheck(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, response{Code: 1002, Message: "method not allowed", Data: nil})
+		return
+	}
+	controlURL := strings.TrimSpace(os.Getenv("CONTROL_PUBLIC_URL"))
+	scriptURL := strings.TrimSpace(os.Getenv("INSTALL_NODE_SCRIPT_URL"))
+	adminKey := strings.TrimSpace(os.Getenv("ADMIN_API_KEY"))
+	mockCF := isMockEnabled("MOCK_CLOUDFLARE", true)
+	mockBT := isMockEnabled("MOCK_BT", true)
+	warnings := make([]string, 0)
+	if controlURL == "" {
+		warnings = append(warnings, "CONTROL_PUBLIC_URL 未设置，生成安装命令将回退到请求 Host")
+	}
+	if scriptURL == "" {
+		warnings = append(warnings, "INSTALL_NODE_SCRIPT_URL 未设置，无法生成节点一键安装命令")
+	}
+	if adminKey == "" {
+		warnings = append(warnings, "ADMIN_API_KEY 未设置，管理接口未启用鉴权")
+	}
+	if mockCF {
+		warnings = append(warnings, "MOCK_CLOUDFLARE 当前为 mock 模式")
+	}
+	if mockBT {
+		warnings = append(warnings, "MOCK_BT 当前为 mock 模式")
+	}
+	writeJSON(w, http.StatusOK, response{
+		Code:    0,
+		Message: "ok",
+		Data: map[string]interface{}{
+			"ready":              len(warnings) == 0,
+			"control_public_url": controlURL,
+			"install_script_url": scriptURL,
+			"admin_api_key_set":  adminKey != "",
+			"mock_cloudflare":    mockCF,
+			"mock_bt":            mockBT,
+			"warnings":           warnings,
+		},
+	})
+}
+
+func (s *server) handleNodeInstallCommand(w http.ResponseWriter, r *http.Request, nodeID int64) {
+	var nodeExists int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM nodes WHERE id = ?`, nodeID).Scan(&nodeExists); err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	if nodeExists == 0 {
+		writeJSON(w, http.StatusNotFound, response{Code: 2001, Message: "node not found", Data: nil})
+		return
+	}
+	controlURL := strings.TrimSpace(os.Getenv("CONTROL_PUBLIC_URL"))
+	if controlURL == "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		controlURL = scheme + "://" + r.Host
+	}
+	controlURL = strings.TrimRight(controlURL, "/")
+	scriptURL := strings.TrimSpace(os.Getenv("INSTALL_NODE_SCRIPT_URL"))
+	if scriptURL == "" {
+		writeJSON(w, http.StatusBadRequest, response{
+			Code:    1002,
+			Message: "INSTALL_NODE_SCRIPT_URL is required for install command",
+			Data: map[string]string{
+				"hint": "set INSTALL_NODE_SCRIPT_URL env, e.g. https://your-domain/install_node.sh",
+			},
+		})
+		return
+	}
+	cmd := "curl -fsSL " + scriptURL + " | bash -s -- " + controlURL
+	writeJSON(w, http.StatusOK, response{
+		Code:    0,
+		Message: "ok",
+		Data: map[string]interface{}{
+			"node_id":          nodeID,
+			"control_url":      controlURL,
+			"install_script":   scriptURL,
+			"install_command":  cmd,
+			"requires_env_set": false,
+		},
+	})
 }
 
 func (s *server) handleTasks(w http.ResponseWriter, r *http.Request) {
@@ -460,6 +709,21 @@ func (s *server) handleBindDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	if !strings.HasPrefix(req.Path, "/") {
 		req.Path = "/" + req.Path
+	}
+	var conflictCount int
+	if err := s.db.QueryRow(`
+SELECT COUNT(1)
+FROM domains
+WHERE path = ? AND status = 'bound' AND domain <> ?
+`, req.Path, req.Domain).Scan(&conflictCount); err != nil {
+		s.writeAuditLog(operationID, "bind_domain", "domain", 0, req.NodeID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	if conflictCount > 0 {
+		s.writeAuditLog(operationID, "bind_domain", "domain", 0, req.NodeID, "error", "path conflict")
+		writeJSON(w, http.StatusBadRequest, response{Code: 1002, Message: "path conflict: already bound by another domain", Data: nil})
+		return
 	}
 	var nodeExists int
 	if err := s.db.QueryRow(`SELECT COUNT(1) FROM nodes WHERE id = ?`, req.NodeID).Scan(&nodeExists); err != nil {
@@ -672,6 +936,28 @@ func (s *server) handleBTNginxApply(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(req.Path, "/") {
 		req.Path = "/" + req.Path
 	}
+	var nodeExists int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM nodes WHERE id = ?`, req.NodeID).Scan(&nodeExists); err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	if nodeExists == 0 {
+		writeJSON(w, http.StatusNotFound, response{Code: 2001, Message: "node not found", Data: nil})
+		return
+	}
+	var pathConflict int
+	if err := s.db.QueryRow(`
+SELECT COUNT(1)
+FROM domains
+WHERE path = ? AND status = 'bound' AND domain <> ?
+`, req.Path, req.Domain).Scan(&pathConflict); err != nil {
+		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
+		return
+	}
+	if pathConflict > 0 {
+		writeJSON(w, http.StatusBadRequest, response{Code: 1002, Message: "path conflict: already bound by another domain", Data: nil})
+		return
+	}
 	_, _, panelURL, panelKey, _, cfgErr := s.getIntegrationConfigRaw("bt")
 	if cfgErr != nil {
 		if errors.Is(cfgErr, sql.ErrNoRows) {
@@ -681,7 +967,8 @@ func (s *server) handleBTNginxApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: cfgErr.Error(), Data: nil})
 		return
 	}
-	snippet := fmt.Sprintf("location %s {\n    proxy_pass http://127.0.0.1:20001;\n}", req.Path)
+	listenPort := 20000 + int(req.NodeID%10000)
+	snippet := fmt.Sprintf("location %s {\n    proxy_pass http://127.0.0.1:%d;\n}", req.Path, listenPort)
 	status := "dry_run"
 	if !req.DryRun {
 		status = "mock_applied"
@@ -709,6 +996,7 @@ func (s *server) handleBTNginxApply(w http.ResponseWriter, r *http.Request) {
 			"status":       status,
 			"domain":       req.Domain,
 			"path":         req.Path,
+			"listen_port":  listenPort,
 			"snippet":      snippet,
 			"mode":         mode,
 		},
@@ -823,7 +1111,7 @@ func (s *server) handleSubscriptionJSON(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	rows, err := s.db.Query(`
-SELECT n.id, n.name, n.ip, cv.id, cv.protocol, cv.transport, cv.enable_tls, cv.signature, cv.created_at
+SELECT n.id, n.name, n.region, n.tags, n.ip, cv.id, cv.protocol, cv.transport, cv.enable_tls, cv.signature, cv.created_at
 FROM nodes n
 JOIN config_versions cv ON cv.id = (
   SELECT id
@@ -844,6 +1132,9 @@ ORDER BY n.id DESC
 	type item struct {
 		NodeID          int64  `json:"node_id"`
 		NodeName        string `json:"node_name"`
+		Region          string `json:"region"`
+		Tags            string `json:"tags"`
+		TagList         []string `json:"tag_list"`
 		IP              string `json:"ip"`
 		ConfigVersionID int64  `json:"config_version_id"`
 		Protocol        string `json:"protocol"`
@@ -856,23 +1147,57 @@ ORDER BY n.id DESC
 	for rows.Next() {
 		var it item
 		var tlsInt int
-		if err := rows.Scan(&it.NodeID, &it.NodeName, &it.IP, &it.ConfigVersionID, &it.Protocol, &it.Transport, &tlsInt, &it.Signature, &it.CreatedAt); err != nil {
+		if err := rows.Scan(&it.NodeID, &it.NodeName, &it.Region, &it.Tags, &it.IP, &it.ConfigVersionID, &it.Protocol, &it.Transport, &tlsInt, &it.Signature, &it.CreatedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
 			return
 		}
 		it.EnableTLS = tlsInt == 1
+		it.TagList = splitTags(it.Tags)
 		items = append(items, it)
 	}
-	writeJSON(w, http.StatusOK, response{Code: 0, Message: "ok", Data: items})
+	groupBy := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("group_by")))
+	if groupBy != "region" && groupBy != "tag" {
+		writeJSON(w, http.StatusOK, response{Code: 0, Message: "ok", Data: items})
+		return
+	}
+	grouped := map[string][]item{}
+	if groupBy == "region" {
+		for _, it := range items {
+			k := it.Region
+			if k == "" {
+				k = "unknown"
+			}
+			grouped[k] = append(grouped[k], it)
+		}
+	} else {
+		for _, it := range items {
+			tags := it.TagList
+			if len(tags) == 0 {
+				grouped["untagged"] = append(grouped["untagged"], it)
+				continue
+			}
+			for _, tag := range tags {
+				grouped[tag] = append(grouped[tag], it)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, response{
+		Code:    0,
+		Message: "ok",
+		Data: map[string]interface{}{
+			"group_by": groupBy,
+			"groups":   grouped,
+		},
+	})
 }
 
 func (s *server) handleNodeDetail(w http.ResponseWriter, nodeID int64) {
 	var n node
 	err := s.db.QueryRow(`
-SELECT id, name, mode, token, status, ip, last_heartbeat_at, created_at
+SELECT id, name, region, tags, mode, token, status, ip, latency_ms, last_heartbeat_at, created_at
 FROM nodes
 WHERE id = ?
-`, nodeID).Scan(&n.ID, &n.Name, &n.Mode, &n.Token, &n.Status, &n.IP, &n.LastHeartbeatAt, &n.CreatedAt)
+`, nodeID).Scan(&n.ID, &n.Name, &n.Region, &n.Tags, &n.Mode, &n.Token, &n.Status, &n.IP, &n.LatencyMS, &n.LastHeartbeatAt, &n.CreatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSON(w, http.StatusNotFound, response{Code: 2001, Message: "node not found", Data: nil})
@@ -1096,7 +1421,7 @@ ORDER BY n.id DESC
 
 func (s *server) handleListNodes(w http.ResponseWriter) {
 	rows, err := s.db.Query(`
-SELECT id, name, mode, token, status, ip, last_heartbeat_at, created_at
+SELECT id, name, region, tags, mode, token, status, ip, latency_ms, last_heartbeat_at, created_at
 FROM nodes
 ORDER BY id DESC
 `)
@@ -1109,7 +1434,7 @@ ORDER BY id DESC
 	var nodes []node
 	for rows.Next() {
 		var n node
-		if err := rows.Scan(&n.ID, &n.Name, &n.Mode, &n.Token, &n.Status, &n.IP, &n.LastHeartbeatAt, &n.CreatedAt); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Region, &n.Tags, &n.Mode, &n.Token, &n.Status, &n.IP, &n.LatencyMS, &n.LastHeartbeatAt, &n.CreatedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
 			return
 		}
@@ -1121,8 +1446,10 @@ ORDER BY id DESC
 
 func (s *server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
-		Mode string `json:"mode"`
+		Name   string `json:"name"`
+		Region string `json:"region"`
+		Tags   string `json:"tags"`
+		Mode   string `json:"mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, response{Code: 1002, Message: "invalid json body", Data: nil})
@@ -1130,8 +1457,10 @@ func (s *server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req.Name = strings.TrimSpace(req.Name)
+	req.Region = strings.TrimSpace(strings.ToLower(req.Region))
+	req.Tags = normalizeTags(req.Tags)
 	req.Mode = strings.TrimSpace(req.Mode)
-	if err := validateNodePayload(req.Name, req.Mode); err != nil {
+	if err := validateNodePayload(req.Name, req.Mode, req.Region, req.Tags); err != nil {
 		writeJSON(w, http.StatusBadRequest, response{Code: 1002, Message: err.Error(), Data: nil})
 		return
 	}
@@ -1140,9 +1469,9 @@ func (s *server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	token := "node_" + strconv.FormatInt(time.Now().UnixNano(), 10)
 
 	res, err := s.db.Exec(`
-INSERT INTO nodes(name, mode, token, status, ip, last_heartbeat_at, created_at)
-VALUES(?, ?, ?, 'online', '', '', ?)
-`, req.Name, req.Mode, token, createdAt)
+INSERT INTO nodes(name, region, tags, mode, token, status, ip, latency_ms, last_heartbeat_at, created_at)
+VALUES(?, ?, ?, ?, ?, 'online', '', 0, '', ?)
+`, req.Name, req.Region, req.Tags, req.Mode, token, createdAt)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
 		return
@@ -1155,6 +1484,8 @@ VALUES(?, ?, ?, 'online', '', '', ?)
 		Data: map[string]interface{}{
 			"id":    id,
 			"name":  req.Name,
+			"region": req.Region,
+			"tags":  req.Tags,
 			"mode":  req.Mode,
 			"token": token,
 		},
@@ -1283,7 +1614,7 @@ func (s *server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Format(time.RFC3339)
 	if err == nil {
 		_, execErr := s.db.Exec(`
-UPDATE nodes SET ip = ?, status = 'online', last_heartbeat_at = ?
+UPDATE nodes SET ip = ?, status = 'online', latency_ms = 0, last_heartbeat_at = ?
 WHERE id = ?
 `, req.IP, now, existingID)
 		if execErr != nil {
@@ -1308,8 +1639,8 @@ WHERE id = ?
 
 	token := "node_" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	res, execErr := s.db.Exec(`
-INSERT INTO nodes(name, mode, token, status, ip, last_heartbeat_at, created_at)
-VALUES(?, 'snippet', ?, 'online', ?, ?, ?)
+INSERT INTO nodes(name, region, tags, mode, token, status, ip, latency_ms, last_heartbeat_at, created_at)
+VALUES(?, '', '', 'snippet', ?, 'online', ?, 0, ?, ?)
 `, req.Hostname, token, req.IP, now, now)
 	if execErr != nil {
 		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: execErr.Error(), Data: nil})
@@ -1340,8 +1671,9 @@ func (s *server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Status string `json:"status"`
-		IP     string `json:"ip"`
+		Status    string `json:"status"`
+		IP        string `json:"ip"`
+		LatencyMS *int   `json:"latency_ms"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	req.Status = strings.TrimSpace(req.Status)
@@ -1349,13 +1681,21 @@ func (s *server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if req.Status == "" {
 		req.Status = "online"
 	}
+	latencyMS := -1
+	if req.LatencyMS != nil {
+		if *req.LatencyMS < 0 {
+			latencyMS = 0
+		} else {
+			latencyMS = *req.LatencyMS
+		}
+	}
 
 	now := time.Now().Format(time.RFC3339)
 	res, err := s.db.Exec(`
 UPDATE nodes
-SET status = ?, ip = CASE WHEN ? = '' THEN ip ELSE ? END, last_heartbeat_at = ?
+SET status = ?, ip = CASE WHEN ? = '' THEN ip ELSE ? END, latency_ms = CASE WHEN ? < 0 THEN latency_ms ELSE ? END, last_heartbeat_at = ?
 WHERE token = ?
-`, req.Status, req.IP, req.IP, now, token)
+`, req.Status, req.IP, req.IP, latencyMS, latencyMS, now, token)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, response{Code: 3001, Message: err.Error(), Data: nil})
 		return
@@ -1427,6 +1767,23 @@ LIMIT 1
 		taskStatus = "running"
 	}
 
+	routePath := fmt.Sprintf("/node-%d", nodeID)
+	routeDomain := ""
+	_ = s.db.QueryRow(`
+SELECT domain, path
+FROM domains
+WHERE node_id = ? AND status = 'bound'
+ORDER BY id DESC
+LIMIT 1
+`, nodeID).Scan(&routeDomain, &routePath)
+	if routePath == "" {
+		routePath = fmt.Sprintf("/node-%d", nodeID)
+	}
+	if !strings.HasPrefix(routePath, "/") {
+		routePath = "/" + routePath
+	}
+	listenPort := 20000 + int(nodeID%10000)
+
 	writeJSON(w, http.StatusOK, response{
 		Code:    0,
 		Message: "ok",
@@ -1435,6 +1792,11 @@ LIMIT 1
 			"config":      cfg,
 			"task_id":     taskID,
 			"task_status": taskStatus,
+			"route": map[string]interface{}{
+				"domain":      routeDomain,
+				"path":        routePath,
+				"listen_port": listenPort,
+			},
 		},
 	})
 }
@@ -1692,14 +2054,57 @@ func ensureColumn(db *sql.DB, tableName, columnName, columnDef string) error {
 	return err
 }
 
-func validateNodePayload(name, mode string) error {
+func validateNodePayload(name, mode, region, tags string) error {
 	if name == "" {
 		return errors.New("name is required")
 	}
 	if mode != "snippet" && mode != "bt_api" {
 		return errors.New("mode must be snippet or bt_api")
 	}
+	if len(region) > 32 {
+		return errors.New("region is too long")
+	}
+	if len(tags) > 128 {
+		return errors.New("tags is too long")
+	}
 	return nil
+}
+
+func normalizeTags(raw string) string {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, ",")
+	uniq := map[string]struct{}{}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		if _, ok := uniq[t]; ok {
+			continue
+		}
+		uniq[t] = struct{}{}
+		out = append(out, t)
+	}
+	return strings.Join(out, ",")
+}
+
+func splitTags(tags string) []string {
+	if strings.TrimSpace(tags) == "" {
+		return []string{}
+	}
+	parts := strings.Split(tags, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func isAllowed(value string, allowed []string) bool {
@@ -1744,6 +2149,36 @@ func isMockEnabled(envName string, defaultValue bool) bool {
 }
 
 func callCloudflareDNS(apiToken, zoneID, domain, ip string, proxied bool) error {
+	apiToken = strings.TrimSpace(apiToken)
+	zoneID = strings.TrimSpace(zoneID)
+	domain = strings.TrimSpace(strings.ToLower(domain))
+	ip = strings.TrimSpace(ip)
+	if apiToken == "" || zoneID == "" {
+		return errors.New("cloudflare api_token or zone_id is empty")
+	}
+	if domain == "" || ip == "" {
+		return errors.New("cloudflare domain or ip is empty")
+	}
+	baseURL := strings.TrimSpace(os.Getenv("CLOUDFLARE_API_BASE"))
+	if baseURL == "" {
+		baseURL = "https://api.cloudflare.com/client/v4"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	client := &http.Client{Timeout: 10 * time.Second}
+	headers := map[string]string{
+		"Authorization": "Bearer " + apiToken,
+		"Content-Type":  "application/json",
+	}
+	listURL := fmt.Sprintf("%s/zones/%s/dns_records?type=A&name=%s&per_page=1", baseURL, zoneID, url.QueryEscape(domain))
+	listRespBody, err := doJSONRequest(client, http.MethodGet, listURL, headers, nil)
+	if err != nil {
+		return err
+	}
+	listIDs, err := parseCloudflareRecordIDs(listRespBody)
+	if err != nil {
+		return err
+	}
+
 	payload := map[string]interface{}{
 		"type":    "A",
 		"name":    domain,
@@ -1751,53 +2186,147 @@ func callCloudflareDNS(apiToken, zoneID, domain, ip string, proxied bool) error 
 		"proxied": proxied,
 		"ttl":     1,
 	}
-	body, err := json.Marshal(payload)
+	method := http.MethodPost
+	writeURL := fmt.Sprintf("%s/zones/%s/dns_records", baseURL, zoneID)
+	if len(listIDs) > 0 {
+		method = http.MethodPut
+		writeURL = fmt.Sprintf("%s/zones/%s/dns_records/%s", baseURL, zoneID, listIDs[0])
+	}
+	writeRespBody, err := doJSONRequest(client, method, writeURL, headers, payload)
 	if err != nil {
 		return err
 	}
-	url := "https://api.cloudflare.com/client/v4/zones/" + zoneID + "/dns_records"
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+apiToken)
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("cloudflare http status %d", resp.StatusCode)
-	}
-	return nil
+	_, err = parseCloudflareRecordIDs(writeRespBody)
+	return err
 }
 
 func callBTPushNginx(panelURL, panelKey, domain, snippet string) error {
+	panelURL = strings.TrimSpace(panelURL)
+	panelKey = strings.TrimSpace(panelKey)
+	if panelURL == "" || panelKey == "" {
+		return errors.New("bt panel_url or panel_key is empty")
+	}
+	endpoint := strings.TrimRight(panelURL, "/")
+	if !strings.Contains(strings.ToLower(endpoint), "/api/") {
+		endpoint += "/api/autonode/nginx/apply"
+	}
 	payload := map[string]string{
 		"action":  "nginx_apply",
 		"domain":  domain,
 		"snippet": snippet,
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(panelURL, "/")+"/api/autonode/nginx/apply", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-API-Key", panelKey)
-	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 10 * time.Second}
+	respBody, err := doJSONRequest(client, http.MethodPost, endpoint, map[string]string{
+		"X-API-Key":    panelKey,
+		"Content-Type": "application/json",
+	}, payload)
+	if err != nil {
+		return err
+	}
+	return validateBTSuccessResponse(respBody)
+}
+
+func doJSONRequest(client *http.Client, method, reqURL string, headers map[string]string, payload interface{}) ([]byte, error) {
+	var body io.Reader
+	if payload != nil {
+		bs, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(bs)
+	}
+	req, err := http.NewRequest(method, reqURL, body)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("bt http status %d", resp.StatusCode)
+		return nil, fmt.Errorf("http status %d body=%s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return respBody, nil
+}
+
+func parseCloudflareRecordIDs(body []byte) ([]string, error) {
+	if len(body) == 0 {
+		return nil, errors.New("cloudflare empty response")
+	}
+	type cfError struct {
+		Message string `json:"message"`
+	}
+	type cfRecord struct {
+		ID string `json:"id"`
+	}
+	type cfResp struct {
+		Success bool            `json:"success"`
+		Errors  []cfError       `json:"errors"`
+		Result  json.RawMessage `json:"result"`
+	}
+	var parsed cfResp
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("cloudflare invalid json: %w", err)
+	}
+	if !parsed.Success {
+		msg := "cloudflare api returned success=false"
+		if len(parsed.Errors) > 0 && strings.TrimSpace(parsed.Errors[0].Message) != "" {
+			msg = parsed.Errors[0].Message
+		}
+		return nil, errors.New(msg)
+	}
+	ids := make([]string, 0, 1)
+	if len(parsed.Result) == 0 || string(parsed.Result) == "null" {
+		return ids, nil
+	}
+	var list []cfRecord
+	if err := json.Unmarshal(parsed.Result, &list); err == nil {
+		for _, item := range list {
+			if strings.TrimSpace(item.ID) != "" {
+				ids = append(ids, item.ID)
+			}
+		}
+		return ids, nil
+	}
+	var single cfRecord
+	if err := json.Unmarshal(parsed.Result, &single); err == nil {
+		if strings.TrimSpace(single.ID) != "" {
+			ids = append(ids, single.ID)
+		}
+		return ids, nil
+	}
+	return ids, nil
+}
+
+func validateBTSuccessResponse(body []byte) error {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil
+	}
+	getMsg := func() string {
+		for _, key := range []string{"message", "msg", "error"} {
+			if v, ok := parsed[key].(string); ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		return "bt api returned unsuccessful response"
+	}
+	if v, ok := parsed["status"].(bool); ok && !v {
+		return errors.New(getMsg())
+	}
+	if v, ok := parsed["success"].(bool); ok && !v {
+		return errors.New(getMsg())
+	}
+	if v, ok := parsed["code"].(float64); ok && int(v) != 0 {
+		return errors.New(getMsg())
 	}
 	return nil
 }
@@ -1919,7 +2448,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Node-Token")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Node-Token, X-API-Key")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

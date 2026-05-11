@@ -14,6 +14,7 @@ fi
 echo "[2/4] 结束 nohup 后台进程（若存在）"
 if command -v pkill >/dev/null 2>&1; then
   pkill -f "/opt/autonode-agent/agent_loop.sh" >/dev/null 2>&1 || true
+  pkill -f "python3 -m http.server" >/dev/null 2>&1 || true
 fi
 
 echo "[3/4] 清理目录"

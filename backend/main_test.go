@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -243,5 +244,145 @@ func TestIntegrationConfigAndMockActions(t *testing.T) {
 	jobs := requestJSON(t, h, http.MethodGet, "/api/v1/integrations/jobs", nil, nil)
 	if int(jobs["code"].(float64)) != 0 {
 		t.Fatalf("integration jobs failed: %+v", jobs)
+	}
+}
+
+func TestHeartbeatUpdatesLatency(t *testing.T) {
+	_, h, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	createResp := requestJSON(t, h, http.MethodPost, "/api/v1/nodes", map[string]interface{}{
+		"name": "latency-node",
+		"mode": "snippet",
+	}, nil)
+	token := createResp["data"].(map[string]interface{})["token"].(string)
+
+	hbResp := requestJSON(t, h, http.MethodPost, "/api/v1/agent/heartbeat", map[string]interface{}{
+		"status":     "online",
+		"ip":         "1.2.3.4",
+		"latency_ms": 123,
+	}, map[string]string{
+		"X-Node-Token": token,
+	})
+	if int(hbResp["code"].(float64)) != 0 {
+		t.Fatalf("heartbeat failed: %+v", hbResp)
+	}
+
+	listResp := requestJSON(t, h, http.MethodGet, "/api/v1/nodes", nil, nil)
+	if int(listResp["code"].(float64)) != 0 {
+		t.Fatalf("list nodes failed: %+v", listResp)
+	}
+	nodes := listResp["data"].([]interface{})
+	if len(nodes) == 0 {
+		t.Fatalf("expected at least one node")
+	}
+	first := nodes[0].(map[string]interface{})
+	if int(first["latency_ms"].(float64)) != 123 {
+		t.Fatalf("latency_ms not updated: %+v", first)
+	}
+}
+
+func TestLatestConfigIncludesRouteInfo(t *testing.T) {
+	_, h, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	createResp := requestJSON(t, h, http.MethodPost, "/api/v1/nodes", map[string]interface{}{
+		"name": "route-node",
+		"mode": "snippet",
+	}, nil)
+	token := createResp["data"].(map[string]interface{})["token"].(string)
+
+	_ = requestJSON(t, h, http.MethodPost, "/api/v1/domains", map[string]interface{}{
+		"domain": "route.example.com",
+	}, nil)
+	_ = requestJSON(t, h, http.MethodPost, "/api/v1/domains/bind", map[string]interface{}{
+		"domain":  "route.example.com",
+		"node_id": 1,
+		"path":    "/edge",
+	}, nil)
+	_ = requestJSON(t, h, http.MethodPost, "/api/v1/nodes/1/configs/publish", map[string]interface{}{
+		"protocol":   "vless",
+		"transport":  "ws",
+		"enable_tls": false,
+	}, nil)
+
+	latestResp := requestJSON(t, h, http.MethodGet, "/api/v1/agent/configs/latest", nil, map[string]string{
+		"X-Node-Token": token,
+	})
+	if int(latestResp["code"].(float64)) != 0 {
+		t.Fatalf("latest response failed: %+v", latestResp)
+	}
+	route := latestResp["data"].(map[string]interface{})["route"].(map[string]interface{})
+	if route["path"].(string) != "/edge" {
+		t.Fatalf("unexpected route path: %+v", route)
+	}
+	if int(route["listen_port"].(float64)) <= 0 {
+		t.Fatalf("unexpected listen_port: %+v", route)
+	}
+}
+
+func TestCallCloudflareDNSUpsert(t *testing.T) {
+	var methodPath []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methodPath = append(methodPath, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"success":true,"errors":[],"result":[{"id":"rid_1"}]}`))
+			return
+		}
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/rid_1") {
+			_, _ = w.Write([]byte(`{"success":true,"errors":[],"result":{"id":"rid_1"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	t.Setenv("CLOUDFLARE_API_BASE", ts.URL)
+	if err := callCloudflareDNS("token_xxx", "zone_xxx", "demo.example.com", "1.2.3.4", true); err != nil {
+		t.Fatalf("callCloudflareDNS failed: %v", err)
+	}
+	if len(methodPath) != 2 {
+		t.Fatalf("unexpected request count: %v", methodPath)
+	}
+	if methodPath[0] != "GET /zones/zone_xxx/dns_records" {
+		t.Fatalf("unexpected first request: %v", methodPath[0])
+	}
+	if methodPath[1] != "PUT /zones/zone_xxx/dns_records/rid_1" {
+		t.Fatalf("unexpected second request: %v", methodPath[1])
+	}
+}
+
+func TestCallCloudflareDNSError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"invalid token"}]}`))
+	}))
+	defer ts.Close()
+
+	t.Setenv("CLOUDFLARE_API_BASE", ts.URL)
+	err := callCloudflareDNS("bad_token", "zone_xxx", "demo.example.com", "1.2.3.4", false)
+	if err == nil {
+		t.Fatalf("expected error for cloudflare failure")
+	}
+	if !strings.Contains(err.Error(), "invalid token") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCallBTPushNginxValidateResponse(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/autonode/nginx/apply" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":false,"msg":"permission denied"}`))
+	}))
+	defer ts.Close()
+
+	err := callBTPushNginx(ts.URL, "bt_key", "demo.example.com", "location /x {}")
+	if err == nil {
+		t.Fatalf("expected bt error")
+	}
+	if !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("unexpected bt error: %v", err)
 	}
 }

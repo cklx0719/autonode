@@ -3,6 +3,8 @@ import './App.css'
 
 function App() {
   const [name, setName] = useState('')
+  const [region, setRegion] = useState('')
+  const [tags, setTags] = useState('')
   const [mode, setMode] = useState('snippet')
   const [nodes, setNodes] = useState([])
   const [loading, setLoading] = useState(false)
@@ -36,14 +38,35 @@ function App() {
   const [integrationDomain, setIntegrationDomain] = useState('')
   const [integrationNodeId, setIntegrationNodeId] = useState('')
   const [integrationPath, setIntegrationPath] = useState('/demo')
+  const [btDryRun, setBtDryRun] = useState(true)
   const [integrationResult, setIntegrationResult] = useState('')
   const [integrationJobs, setIntegrationJobs] = useState([])
+  const [auditLogs, setAuditLogs] = useState([])
+  const [loadingAuditLogs, setLoadingAuditLogs] = useState(false)
+  const [installingNodeId, setInstallingNodeId] = useState(null)
+  const [adminApiKey, setAdminApiKey] = useState('')
+  const [metricsSummary, setMetricsSummary] = useState(null)
+  const [bootstrapCheck, setBootstrapCheck] = useState(null)
+  const [loadingOpsPanel, setLoadingOpsPanel] = useState(false)
+
+  const apiFetch = (url, options = {}) => {
+    const mergedHeaders = {
+      ...(options.headers || {}),
+    }
+    if (adminApiKey.trim()) {
+      mergedHeaders['X-API-Key'] = adminApiKey.trim()
+    }
+    return fetch(url, {
+      ...options,
+      headers: mergedHeaders,
+    })
+  }
 
   const loadNodes = async () => {
     setLoading(true)
     setError('')
     try {
-      const res = await fetch('/api/v1/nodes')
+      const res = await apiFetch('/api/v1/nodes')
       const body = await res.json()
       if (body.code !== 0) {
         throw new Error(body.message || '加载节点失败')
@@ -63,12 +86,14 @@ function App() {
     loadDomains()
     loadIntegrationConfigs()
     loadIntegrationJobs()
+    loadAuditLogs()
+    loadOpsPanel()
   }, [])
 
   const loadTasks = async (status = taskStatusFilter) => {
     try {
       const query = status ? `?status=${encodeURIComponent(status)}` : ''
-      const res = await fetch(`/api/v1/tasks${query}`)
+      const res = await apiFetch(`/api/v1/tasks${query}`)
       const body = await res.json()
       if (body.code !== 0) {
         throw new Error(body.message || '加载任务失败')
@@ -89,7 +114,7 @@ function App() {
       } else if (type === 'clash') {
         endpoint = '/api/v1/subscriptions/clash'
       }
-      const res = await fetch(endpoint)
+      const res = await apiFetch(endpoint)
       const body = await res.json()
       if (body.code !== 0) {
         throw new Error(body.message || '加载订阅失败')
@@ -111,7 +136,7 @@ function App() {
 
   const loadDomains = async () => {
     try {
-      const res = await fetch('/api/v1/domains')
+      const res = await apiFetch('/api/v1/domains')
       const body = await res.json()
       if (body.code !== 0) {
         throw new Error(body.message || '加载域名失败')
@@ -125,8 +150,8 @@ function App() {
   const loadIntegrationConfigs = async () => {
     try {
       const [cfRes, btRes] = await Promise.all([
-        fetch('/api/v1/integrations/cloudflare/config'),
-        fetch('/api/v1/integrations/bt/config'),
+        apiFetch('/api/v1/integrations/cloudflare/config'),
+        apiFetch('/api/v1/integrations/bt/config'),
       ])
       const cfBody = await cfRes.json()
       const btBody = await btRes.json()
@@ -143,7 +168,7 @@ function App() {
 
   const loadIntegrationJobs = async () => {
     try {
-      const res = await fetch('/api/v1/integrations/jobs')
+      const res = await apiFetch('/api/v1/integrations/jobs')
       const body = await res.json()
       if (body.code !== 0) {
         throw new Error(body.message || '加载集成任务失败')
@@ -154,18 +179,61 @@ function App() {
     }
   }
 
+  const loadAuditLogs = async () => {
+    setLoadingAuditLogs(true)
+    try {
+      const res = await apiFetch('/api/v1/audit-logs')
+      const body = await res.json()
+      if (body.code !== 0) {
+        throw new Error(body.message || '加载审计日志失败')
+      }
+      setAuditLogs(body.data || [])
+    } catch (err) {
+      setError(err.message || '加载审计日志失败')
+    } finally {
+      setLoadingAuditLogs(false)
+    }
+  }
+
+  const loadOpsPanel = async () => {
+    setLoadingOpsPanel(true)
+    try {
+      const [mRes, bRes] = await Promise.all([
+        apiFetch('/api/v1/metrics/summary'),
+        apiFetch('/api/v1/ops/bootstrap-check'),
+      ])
+      const mBody = await mRes.json()
+      const bBody = await bRes.json()
+      if (mBody.code === 0) {
+        setMetricsSummary(mBody.data || null)
+      }
+      if (bBody.code === 0) {
+        setBootstrapCheck(bBody.data || null)
+      }
+      if (mBody.code !== 0 || bBody.code !== 0) {
+        throw new Error(mBody.message || bBody.message || '加载运维总览失败')
+      }
+    } catch (err) {
+      setError(err.message || '加载运维总览失败')
+    } finally {
+      setLoadingOpsPanel(false)
+    }
+  }
+
   const onSubmit = async (event) => {
     event.preventDefault()
     setSubmitting(true)
     setError('')
     try {
-      const res = await fetch('/api/v1/nodes', {
+      const res = await apiFetch('/api/v1/nodes', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           name,
+          region,
+          tags,
           mode,
         }),
       })
@@ -174,6 +242,8 @@ function App() {
         throw new Error(body.message || '创建失败')
       }
       setName('')
+      setRegion('')
+      setTags('')
       await loadNodes()
     } catch (err) {
       setError(err.message || '提交失败')
@@ -186,7 +256,7 @@ function App() {
     setPublishingNodeId(nodeId)
     setError('')
     try {
-      const res = await fetch(`/api/v1/nodes/${nodeId}/configs/publish`, {
+      const res = await apiFetch(`/api/v1/nodes/${nodeId}/configs/publish`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -209,11 +279,32 @@ function App() {
     }
   }
 
+  const onCopyInstallCommand = async (nodeId) => {
+    setInstallingNodeId(nodeId)
+    setError('')
+    try {
+      const res = await apiFetch(`/api/v1/nodes/${nodeId}/install-command`)
+      const body = await res.json()
+      if (body.code !== 0) {
+        throw new Error(body.message || '获取安装命令失败')
+      }
+      const cmd = body.data?.install_command || ''
+      if (!cmd) {
+        throw new Error('安装命令为空')
+      }
+      await navigator.clipboard.writeText(cmd)
+    } catch (err) {
+      setError(err.message || '获取安装命令失败')
+    } finally {
+      setInstallingNodeId(null)
+    }
+  }
+
   const onRetryTask = async (taskId) => {
     setRetryingTaskId(taskId)
     setError('')
     try {
-      const res = await fetch(`/api/v1/tasks/${taskId}/retry`, {
+      const res = await apiFetch(`/api/v1/tasks/${taskId}/retry`, {
         method: 'POST',
       })
       const body = await res.json()
@@ -244,7 +335,7 @@ function App() {
     setLoadingNodeDetail(true)
     setError('')
     try {
-      const res = await fetch(`/api/v1/nodes/${nodeId}/detail`)
+      const res = await apiFetch(`/api/v1/nodes/${nodeId}/detail`)
       const body = await res.json()
       if (body.code !== 0) {
         throw new Error(body.message || '加载节点详情失败')
@@ -264,7 +355,7 @@ function App() {
     setRetryingNextTask(true)
     setError('')
     try {
-      const res = await fetch(`/api/v1/tasks/${taskId}/retry`, {
+      const res = await apiFetch(`/api/v1/tasks/${taskId}/retry`, {
         method: 'POST',
       })
       const body = await res.json()
@@ -287,7 +378,7 @@ function App() {
     setSubmittingDomain(true)
     setError('')
     try {
-      const res = await fetch('/api/v1/domains', {
+      const res = await apiFetch('/api/v1/domains', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain }),
@@ -310,7 +401,7 @@ function App() {
     setBindingDomain(true)
     setError('')
     try {
-      const res = await fetch('/api/v1/domains/bind', {
+      const res = await apiFetch('/api/v1/domains/bind', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -339,7 +430,7 @@ function App() {
     setError('')
     setIntegrationResult('')
     try {
-      const res = await fetch('/api/v1/integrations/cloudflare/config', {
+      const res = await apiFetch('/api/v1/integrations/cloudflare/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ api_token: cfToken, zone_id: cfZoneId }),
@@ -360,7 +451,7 @@ function App() {
     setError('')
     setIntegrationResult('')
     try {
-      const res = await fetch('/api/v1/integrations/bt/config', {
+      const res = await apiFetch('/api/v1/integrations/bt/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ panel_url: btPanelUrl, panel_key: btPanelKey }),
@@ -376,11 +467,11 @@ function App() {
     }
   }
 
-  const onMockCloudflareSync = async () => {
+  const onCloudflareSync = async () => {
     setError('')
     setIntegrationResult('')
     try {
-      const res = await fetch('/api/v1/integrations/cloudflare/dns/sync', {
+      const res = await apiFetch('/api/v1/integrations/cloudflare/dns/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -393,32 +484,32 @@ function App() {
       if (body.code !== 0) {
         throw new Error(body.message || 'Cloudflare 同步失败')
       }
-      setIntegrationResult(`Cloudflare DNS 模拟同步成功，记录：${body.data.domain} -> ${body.data.content}`)
+      setIntegrationResult(`Cloudflare DNS 同步成功，记录：${body.data.domain} -> ${body.data.content}（模式：${body.data.mode}）`)
       await loadIntegrationJobs()
     } catch (err) {
       setError(err.message || 'Cloudflare 同步失败')
     }
   }
 
-  const onMockBTApply = async () => {
+  const onBTApply = async () => {
     setError('')
     setIntegrationResult('')
     try {
-      const res = await fetch('/api/v1/integrations/bt/nginx/apply', {
+      const res = await apiFetch('/api/v1/integrations/bt/nginx/apply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           node_id: Number(integrationNodeId),
           domain: integrationDomain,
           path: integrationPath,
-          dry_run: true,
+          dry_run: btDryRun,
         }),
       })
       const body = await res.json()
       if (body.code !== 0) {
         throw new Error(body.message || '宝塔 Nginx 应用失败')
       }
-      setIntegrationResult(`宝塔 Nginx 模拟成功，状态：${body.data.status}`)
+      setIntegrationResult(`宝塔 Nginx 应用成功，状态：${body.data.status}（模式：${body.data.mode}）`)
       await loadIntegrationJobs()
     } catch (err) {
       setError(err.message || '宝塔 Nginx 应用失败')
@@ -429,6 +520,49 @@ function App() {
     <main className="container">
       <h1>AutoNode 管理台（MVP）</h1>
       <p className="desc">当前实现：节点创建 + 节点列表（Go + SQLite + React）</p>
+      <section className="card form">
+        <h2>管理端 API Key（可选）</h2>
+        <label>
+          X-API-Key
+          <input
+            value={adminApiKey}
+            onChange={(e) => setAdminApiKey(e.target.value)}
+            placeholder="未设置则按无鉴权模式请求"
+          />
+        </label>
+        <button type="button" onClick={loadOpsPanel} disabled={loadingOpsPanel}>
+          {loadingOpsPanel ? '加载中...' : '刷新运维总览'}
+        </button>
+      </section>
+
+      <section className="card">
+        <div className="row">
+          <h2>运维总览</h2>
+        </div>
+        <div className="history-grid">
+          <div>
+            <h3>运行指标</h3>
+            <p className="desc-inline">24h 审计量：{metricsSummary?.audit_count_24h ?? '-'}</p>
+            <p className="desc-inline">节点状态：{JSON.stringify(metricsSummary?.nodes_status || {})}</p>
+            <p className="desc-inline">任务状态：{JSON.stringify(metricsSummary?.tasks_status || {})}</p>
+            <p className="desc-inline">集成任务：{JSON.stringify(metricsSummary?.integration_jobs || {})}</p>
+          </div>
+          <div>
+            <h3>上线前检查</h3>
+            <p className="desc-inline">ready：{String(bootstrapCheck?.ready ?? false)}</p>
+            <p className="desc-inline">CONTROL_PUBLIC_URL：{bootstrapCheck?.control_public_url || '-'}</p>
+            <p className="desc-inline">INSTALL_NODE_SCRIPT_URL：{bootstrapCheck?.install_script_url || '-'}</p>
+            <p className="desc-inline">ADMIN_API_KEY：{bootstrapCheck?.admin_api_key_set ? '已设置' : '未设置'}</p>
+            {Array.isArray(bootstrapCheck?.warnings) && bootstrapCheck.warnings.length > 0 && (
+              <ul>
+                {bootstrapCheck.warnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      </section>
 
       <form className="card form" onSubmit={onSubmit}>
         <h2>新增节点</h2>
@@ -439,6 +573,22 @@ function App() {
             onChange={(e) => setName(e.target.value)}
             placeholder="例如 hk-01"
             required
+          />
+        </label>
+        <label>
+          地区（可选）
+          <input
+            value={region}
+            onChange={(e) => setRegion(e.target.value)}
+            placeholder="例如 hk / sg / us"
+          />
+        </label>
+        <label>
+          标签（可选，逗号分隔）
+          <input
+            value={tags}
+            onChange={(e) => setTags(e.target.value)}
+            placeholder="例如 vip,streaming"
           />
         </label>
         <label>
@@ -466,9 +616,15 @@ function App() {
             <tr>
               <th>ID</th>
               <th>名称</th>
+              <th>地区</th>
+              <th>标签</th>
               <th>模式</th>
               <th>状态</th>
+              <th>IP</th>
+              <th>延迟(ms)</th>
+              <th>最近心跳</th>
               <th>发布配置</th>
+              <th>安装命令</th>
               <th>详情</th>
               <th>Token</th>
               <th>创建时间</th>
@@ -477,7 +633,7 @@ function App() {
           <tbody>
             {nodes.length === 0 && (
               <tr>
-                <td colSpan="8" className="empty">
+                <td colSpan="14" className="empty">
                   暂无节点
                 </td>
               </tr>
@@ -486,8 +642,23 @@ function App() {
               <tr key={n.id}>
                 <td>{n.id}</td>
                 <td>{n.name}</td>
+                <td>{n.region || '-'}</td>
+                <td>{n.tags || '-'}</td>
                 <td>{n.mode}</td>
                 <td>{n.status}</td>
+                <td>{n.ip || '-'}</td>
+                <td>{typeof n.latency_ms === 'number' ? n.latency_ms : '-'}</td>
+                <td>{n.last_heartbeat_at || '-'}</td>
+                <td>
+                  <button
+                    type="button"
+                    className="small-btn"
+                    onClick={() => onCopyInstallCommand(n.id)}
+                    disabled={installingNodeId === n.id}
+                  >
+                    {installingNodeId === n.id ? '生成中...' : '复制命令'}
+                  </button>
+                </td>
                 <td>
                   <button
                     type="button"
@@ -512,6 +683,52 @@ function App() {
                 </td>
                 <td className="token">{n.token}</td>
                 <td>{n.created_at}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      <section className="card">
+        <div className="row">
+          <h2>操作审计日志</h2>
+          <button type="button" onClick={loadAuditLogs} disabled={loadingAuditLogs}>
+            {loadingAuditLogs ? '刷新中...' : '刷新'}
+          </button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>operation_id</th>
+              <th>action</th>
+              <th>target</th>
+              <th>node_id</th>
+              <th>status</th>
+              <th>message</th>
+              <th>时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            {auditLogs.length === 0 && (
+              <tr>
+                <td colSpan="8" className="empty">
+                  暂无审计日志
+                </td>
+              </tr>
+            )}
+            {auditLogs.map((l) => (
+              <tr key={l.id}>
+                <td>{l.id}</td>
+                <td>{l.operation_id}</td>
+                <td>{l.action}</td>
+                <td>
+                  {l.target_type}:{l.target_id}
+                </td>
+                <td>{l.node_id}</td>
+                <td>{l.status}</td>
+                <td className="error-msg">{l.message}</td>
+                <td>{l.created_at}</td>
               </tr>
             ))}
           </tbody>
@@ -563,9 +780,16 @@ function App() {
               路径（宝塔）
               <input value={integrationPath} onChange={(e) => setIntegrationPath(e.target.value)} placeholder="/demo" />
             </label>
+            <label>
+              宝塔 dry_run
+              <select value={btDryRun ? '1' : '0'} onChange={(e) => setBtDryRun(e.target.value === '1')}>
+                <option value="1">是（仅验证）</option>
+                <option value="0">否（允许真实应用）</option>
+              </select>
+            </label>
             <div className="row-actions">
-              <button type="button" onClick={onMockCloudflareSync}>模拟 Cloudflare DNS</button>
-              <button type="button" onClick={onMockBTApply}>模拟宝塔应用</button>
+              <button type="button" onClick={onCloudflareSync}>执行 Cloudflare DNS</button>
+              <button type="button" onClick={onBTApply}>执行宝塔应用</button>
             </div>
           </form>
         </div>
@@ -826,6 +1050,9 @@ function App() {
             <p className="desc-inline">
               节点状态：{nodeDetail.node.status}，IP：{nodeDetail.node.ip || '-'}，最近心跳：
               {nodeDetail.node.last_heartbeat_at || '-'}
+            </p>
+            <p className="desc-inline">
+              地区：{nodeDetail.node.region || '-'}，标签：{nodeDetail.node.tags || '-'}
             </p>
             <p className="desc-inline">
               下一待执行任务：
